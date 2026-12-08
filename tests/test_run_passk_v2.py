@@ -134,6 +134,15 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 @pytest.fixture
+def pacing(monkeypatch: pytest.MonkeyPatch, offline: list[float]) -> list[float]:
+    """Only the sleeps passk_v2 itself requests. Its own `time` name is swapped for a
+    stand-in, so stdlib sleeps (3.12's subprocess wait loop) go to `offline` instead."""
+    naps: list[float] = []
+    monkeypatch.setattr(passk_v2, "time", SimpleNamespace(sleep=naps.append))
+    return naps
+
+
+@pytest.fixture
 def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> runner_v2.V2Config:
     """The repo's layout under tmp, with a stand-in for the user's memory.jsonl."""
     root = (tmp_path / "repo").resolve()
@@ -355,12 +364,28 @@ def test_traces_of_every_trial_survive(cfg: runner_v2.V2Config) -> None:
 
 
 def test_pauses_between_tasks_and_between_trials(
-    cfg: runner_v2.V2Config, offline: list[float]
+    cfg: runner_v2.V2Config, pacing: list[float]
 ) -> None:
     paced = replace(_only(cfg, "single-01", "single-02"), sleep_seconds=2)
     with contextlib.redirect_stdout(io.StringIO()):
         passk_v2.main_passk_v2(paced, FAKE, 3, 15, model=_answering())
-    assert offline == [2, 15, 2, 15, 2]
+    assert pacing == [2, 15, 2, 15, 2]
+
+
+def test_pacing_ignores_sleeps_from_outside_passk_v2(
+    cfg: runner_v2.V2Config, pacing: list[float]
+) -> None:
+    # Stands in for stdlib sleeps, e.g. subprocess's wait loop on Python 3.12.
+    answer = _answering()
+
+    def model(messages: list[ChatCompletionMessageParam]) -> ChatCompletionMessage:
+        time.sleep(0.001)
+        return answer(messages)
+
+    paced = replace(_only(cfg, "single-01", "single-02"), sleep_seconds=2)
+    with contextlib.redirect_stdout(io.StringIO()):
+        passk_v2.main_passk_v2(paced, FAKE, 3, 15, model=model)
+    assert pacing == [2, 15, 2, 15, 2]
 
 
 # --- independence: workspace and memory ---------------------------------------
