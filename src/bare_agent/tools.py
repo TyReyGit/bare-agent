@@ -77,6 +77,46 @@ _BANNED_OPTIONS: dict[str, frozenset[str]] = {
 
 _BASH_TIMEOUT_SECONDS = 10
 
+# The most characters of tool output the model sees in one result. Counted in
+# characters, not tokens: no tokenizer dependency, and it is the same number
+# for every provider. Applied once, at dispatch (agent._execute_tool), after
+# the permission gate. The truncation marker appended after the kept head is
+# not counted in it.
+MAX_TOOL_OUTPUT_CHARS = 8000
+
+
+class PagedOutput(str):
+    """A tool result that is already bounded and carries its own marker.
+
+    read_file pages long files itself, so it can say which lines were shown
+    and what start_line to ask for next. Its page is up to
+    MAX_TOOL_OUTPUT_CHARS of content plus that marker, which is longer than
+    the cap, so cap_output() would cut the marker off. cap_output() returns a
+    PagedOutput unchanged instead.
+
+    This is a type rather than a check for marker text on purpose: a file or
+    command whose output ends in a fake "[truncated: ...]" line must not be
+    able to get past the cap. Only code can make a PagedOutput. Tool output
+    cannot.
+    """
+
+
+def cap_output(text: str) -> str:
+    """Bound one tool result to MAX_TOOL_OUTPUT_CHARS of content.
+
+    Keeps the head and appends a marker saying how much was shown out of how
+    much, and what to do next. No middle elision: the head is what the
+    command produced first, and a narrower command is how to get the rest.
+    Text already within the cap, and PagedOutput, come back unchanged.
+    """
+    if isinstance(text, PagedOutput) or len(text) <= MAX_TOOL_OUTPUT_CHARS:
+        return text
+    return (
+        text[:MAX_TOOL_OUTPUT_CHARS]
+        + f"\n[truncated: showed the first {MAX_TOOL_OUTPUT_CHARS:,} of "
+        f"{len(text):,} characters. Narrow the command's output to see the rest.]"
+    )
+
 _BIN_OPS: dict[type[ast.operator], Callable[[float, float], float]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -93,24 +133,37 @@ _UNARY_OPS: dict[type[ast.unaryop], Callable[[float], float]] = {
 }
 
 
-def read_file(path: str) -> str:
-    """Read a text file from the sandboxed workspace/ directory.
+def read_file(path: str, start_line: int = 1) -> str:
+    """Read a text file from the sandboxed workspace/ directory, a page at a time.
+
+    A file that fits in MAX_TOOL_OUTPUT_CHARS, read from line 1, comes back
+    exactly as stored. Otherwise this returns whole lines from start_line
+    onward, as many as fit in MAX_TOOL_OUTPUT_CHARS, followed by a marker
+    naming the lines shown, the total, and the start_line that continues.
+    Lines are split on '\\n' only, so numbering matches grep -n and sed -n.
 
     Args:
         path: Path to the file, relative to workspace/. Absolute paths and
             paths containing '..' are rejected.
+        start_line: 1-based line to start from. Default 1. A whole-number
+            float (41.0) is accepted, since some providers send integer
+            arguments that way; bool, str and fractional values are not.
 
     Returns:
-        The file's contents as a string on success. On failure, a message
-        describing the problem and, where useful, the files actually
-        available in workspace/ so the caller can retry with a valid path.
+        The file's contents, or one page of them with a continuation marker,
+        on success. On failure, a message describing the problem and the
+        call that would work instead.
 
     Tool schema notes:
         name: read_file
-        description: Read the contents of a file from the workspace directory.
+        description: Read a text file from the workspace directory. Long
+            files come back one page at a time, ending in a note that gives
+            the start_line for the next page.
         parameters:
             path (string, required): Relative path to the file within
                 workspace/, e.g. "notes.txt" or "data/input.csv".
+            start_line (integer, optional): 1-based line to start reading
+                from. Default 1.
     """
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -148,7 +201,7 @@ def read_file(path: str) -> str:
         return f"'{path}' is a directory, not a file. Contents: [{listing}]"
 
     try:
-        return resolved_target.read_text(encoding="utf-8")
+        text = resolved_target.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return (
             f"File '{path}' could not be decoded as UTF-8 text. It may be a "
@@ -156,6 +209,99 @@ def read_file(path: str) -> str:
         )
     except OSError as exc:
         return f"Could not read '{path}': {exc}"
+
+    return _page(path, text, start_line)
+
+
+def _as_line_number(value: object) -> int | None:
+    """start_line as an int, or None if it is not a whole number.
+
+    bool is excluded even though it subclasses int: True would otherwise read
+    as line 1 and hide a malformed call.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _split_lines(text: str) -> list[str]:
+    """Split on '\\n' only, keeping each line's ending.
+
+    Joining the result gives back `text` exactly. str.splitlines() is not
+    used because it also breaks on \\r, \\x0c, \\u2028 and others, which would
+    make line numbers disagree with grep -n.
+    """
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _page(path: str, text: str, start_line: object) -> str:
+    """One page of `text` from start_line, per read_file's contract."""
+    start = _as_line_number(start_line)
+    if start is None:
+        return (
+            f"start_line must be a whole number like 1 or 41, got {start_line!r} "
+            f"({type(start_line).__name__}). Call read_file with an integer "
+            "start_line, or leave it out to read from line 1."
+        )
+    if start < 1:
+        return (
+            f"start_line must be 1 or more (lines are numbered from 1); got {start}. "
+            "Call read_file with start_line=1 to read from the top."
+        )
+
+    if start == 1 and len(text) <= MAX_TOOL_OUTPUT_CHARS:
+        return text
+
+    lines = _split_lines(text)
+    total = len(lines)
+    if start > total:
+        return (
+            f"start_line={start} is past the end of '{path}', which has {total} "
+            f"line{'' if total == 1 else 's'}. Call read_file with a start_line "
+            f"from 1 to {total}."
+            if total
+            else f"start_line={start} is past the end of '{path}', which has 0 "
+            "lines: the file is empty. There is nothing more to read."
+        )
+
+    first = lines[start - 1]
+    if len(first) > MAX_TOOL_OUTPUT_CHARS:
+        if start < total:
+            next_step = f"Call read_file with start_line={start + 1} to continue after it."
+        else:
+            next_step = "It is the last line of the file."
+        return PagedOutput(
+            first[:MAX_TOOL_OUTPUT_CHARS]
+            + f"\n[truncated: line {start} of {total} is {len(first):,} characters "
+            f"long; showed its first {MAX_TOOL_OUTPUT_CHARS:,}. read_file cannot "
+            f"show the rest of this line. {next_step}]"
+        )
+
+    shown: list[str] = []
+    size = 0
+    for line in lines[start - 1 :]:
+        if size + len(line) > MAX_TOOL_OUTPUT_CHARS:
+            break
+        shown.append(line)
+        size += len(line)
+
+    end = start + len(shown) - 1
+    content = "".join(shown)
+    if end == total:
+        return PagedOutput(content)
+    return PagedOutput(
+        content
+        + f"[truncated: showed lines {start}–{end} of {total}. Call read_file "
+        f"with start_line={end + 1} to continue.]"
+    )
 
 
 def extract_program(command: str) -> str | None:

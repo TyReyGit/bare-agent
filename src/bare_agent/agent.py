@@ -211,9 +211,10 @@ def _schema(
          "parameters": {"type": "object", "properties": {arg: {...}, ...},
                         "required": [arg, ...]}}}
 
-    args maps each argument's name to its description. All four current
-    tools (read_file, run_bash, calculate, save_memory) take only required
-    string arguments, so that's the only shape this needs to support.
+    args maps each argument's name to its description. run_bash, calculate
+    and save_memory take only required string arguments, so that's the only
+    shape this needs to support. read_file's optional integer start_line is
+    the exception; its schema is written out in full in TOOL_SCHEMAS.
     """
     return {
         "type": "function",
@@ -234,14 +235,31 @@ def _schema(
 
 # Transcribed from the "Tool schema notes" section of each docstring in tools.py.
 TOOL_SCHEMAS: list[ChatCompletionToolParam] = [
-    _schema(
-        "read_file",
-        "Read the contents of a file from the workspace directory.",
-        {
-            "path": 'Relative path to the file within workspace/, e.g. '
-            '"notes.txt" or "data/input.csv".'
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file from the workspace directory. Long "
+            "files come back one page at a time, ending in a note that gives "
+            "the start_line for the next page.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": 'Relative path to the file within '
+                        'workspace/, e.g. "notes.txt" or "data/input.csv".',
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "1-based line to start reading from. "
+                        "Default 1.",
+                    },
+                },
+                "required": ["path"],
+            },
         },
-    ),
+    },
     _schema(
         "run_bash",
         "Run a shell command and return its stdout. Times out after 10 seconds.",
@@ -664,6 +682,9 @@ def _execute_tool(
     refuses mutating commands unconditionally regardless of what any gate
     decides (see tools.py), so approval has to route to the separate
     privileged executor to have any effect at all.
+
+    Only what a tool returns is passed through tools.cap_output(), after the
+    gate has decided; the gate's own refusal text is returned as-is.
     """
     name = tool_call.function.name
     function = TOOL_FUNCTIONS.get(name)
@@ -685,12 +706,12 @@ def _execute_tool(
 
     if name == "run_bash" and decision.tier is permissions.Tier.ASK_FIRST:
         try:
-            return tools.run_bash_approved(**arguments)
+            return tools.cap_output(tools.run_bash_approved(**arguments))
         except TypeError as exc:
             return f"Invalid arguments for '{name}': {exc}."
 
     try:
-        return function(**arguments)
+        return tools.cap_output(function(**arguments))
     except TypeError as exc:
         return f"Invalid arguments for '{name}': {exc}."
 
