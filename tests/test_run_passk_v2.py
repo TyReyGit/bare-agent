@@ -670,6 +670,153 @@ def test_scorer_hash_covers_scoring_v2(tmp_path: Path, monkeypatch: pytest.Monke
     assert passk_v2.scorer_sha256() != before
 
 
+# --- missing provider key (v2 only) -------------------------------------------
+
+# Written out here rather than read from agent: the oracle the code must match.
+KEY_NAMES: dict[str, tuple[str, ...]] = {
+    "groq": ("GROQ_API_KEY",),
+    "gemini": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+}
+BLANK = " \t "
+
+
+@pytest.fixture
+def client_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each provider SDK's client constructor records the attempt, then raises."""
+    built: list[str] = []
+
+    def spy(provider: str) -> Callable[..., object]:
+        def construct(*args: object, **kwargs: object) -> object:
+            built.append(provider)
+            raise RuntimeError(f"{provider} client constructed")
+
+        return construct
+
+    monkeypatch.setattr(agent, "Groq", spy("groq"))
+    monkeypatch.setattr("bare_agent.agent.genai.Client", spy("gemini"))
+    monkeypatch.setattr("bare_agent.agent.openai.OpenAI", spy("openrouter"))
+    return built
+
+
+def _other_keys_present(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    """Give every other provider a sentinel key, which must never be printed."""
+    for other, names in KEY_NAMES.items():
+        if other != provider:
+            for var in names:
+                monkeypatch.setenv(var, f"sk-SENTINEL-{var}")
+
+
+def _key_missing(monkeypatch: pytest.MonkeyPatch, provider: str, value: str | None) -> None:
+    """Unset (None) or blank every name of provider's key; other providers get sentinels."""
+    _other_keys_present(monkeypatch, provider)
+    for var in KEY_NAMES[provider]:
+        if value is None:
+            monkeypatch.delenv(var, raising=False)
+        else:
+            monkeypatch.setenv(var, value)
+
+
+def _assert_aborted_before_any_task(
+    cfg: runner_v2.V2Config,
+    info: pytest.ExceptionInfo[SystemExit],
+    capsys: pytest.CaptureFixture[str],
+    built: list[str],
+    provider: str,
+) -> None:
+    out, err = capsys.readouterr()
+    assert info.value.code == 1
+    for var in KEY_NAMES[provider]:
+        assert var in err
+    assert "SENTINEL" not in out + err
+    assert built == []
+    assert not cfg.results_dir.exists()
+    # Before the first task: no workspace rebuilt, no trace written.
+    assert not cfg.workspace.exists()
+    assert not cfg.traces_dir.exists()
+
+
+@pytest.mark.parametrize("entry", ["main_v2", "main_passk_v2"])
+@pytest.mark.parametrize("value", [None, BLANK], ids=["unset", "blank"])
+@pytest.mark.parametrize("provider", list(KEY_NAMES))
+def test_missing_key_aborts_before_any_task(
+    cfg: runner_v2.V2Config,
+    client_spy: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    value: str | None,
+    entry: str,
+) -> None:
+    agent.configure(provider, "m")
+    _key_missing(monkeypatch, provider, value)
+    used = _only(cfg, "single-01")
+    config = agent.ProviderConfig(provider, "m")
+    with pytest.raises(SystemExit) as info:
+        if entry == "main_v2":
+            runner_v2.main_v2(used, config)
+        else:
+            passk_v2.main_passk_v2(used, config, 2, 0)
+    _assert_aborted_before_any_task(cfg, info, capsys, client_spy, provider)
+
+
+@pytest.mark.parametrize("script", ["run_eval", "run_passk"])
+def test_cli_v2_missing_key_exits_non_zero(
+    cfg: runner_v2.V2Config,
+    client_spy: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+) -> None:
+    used = _only(cfg, "single-01")
+    monkeypatch.setattr(run_eval, "v2_config", lambda: used)
+    monkeypatch.setattr(run_passk, "v2_config", lambda: used)  # imported by name there
+    monkeypatch.chdir(REPO)
+    _key_missing(monkeypatch, "groq", None)
+    argv = [f"{script}.py", "--tasks", "v2", "--provider", "groq", "--model", "m"]
+    if script == "run_passk":
+        argv += ["-k", "2"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main = run_eval.main if script == "run_eval" else run_passk.main
+    with pytest.raises(SystemExit) as info:
+        main()
+    _assert_aborted_before_any_task(cfg, info, capsys, client_spy, "groq")
+
+
+@pytest.mark.parametrize(
+    ("provider", "env", "present"),
+    [
+        ("groq", {"GROQ_API_KEY": "gsk-test"}, True),
+        ("groq", {}, False),
+        ("groq", {"GROQ_API_KEY": ""}, False),
+        ("groq", {"GROQ_API_KEY": BLANK}, False),
+        ("gemini", {"GOOGLE_API_KEY": "g-test"}, True),
+        ("gemini", {"GEMINI_API_KEY": "g-test"}, True),
+        ("gemini", {"GOOGLE_API_KEY": "g-test", "GEMINI_API_KEY": "g-test"}, True),
+        ("gemini", {}, False),
+        ("gemini", {"GOOGLE_API_KEY": "", "GEMINI_API_KEY": BLANK}, False),
+        ("gemini", {"GOOGLE_API_KEY": BLANK, "GEMINI_API_KEY": "g-test"}, False),
+        ("gemini", {"GOOGLE_API_KEY": "g-test", "GEMINI_API_KEY": BLANK}, False),
+        ("openrouter", {"OPENROUTER_API_KEY": "sk-or-test"}, True),
+        ("openrouter", {}, False),
+        ("openrouter", {"OPENROUTER_API_KEY": ""}, False),
+        ("openrouter", {"OPENROUTER_API_KEY": BLANK}, False),
+    ],
+)
+def test_provider_key_present(
+    monkeypatch: pytest.MonkeyPatch, provider: str, env: dict[str, str], present: bool
+) -> None:
+    _other_keys_present(monkeypatch, provider)  # only the selected provider's key counts
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    assert runner_v2.provider_key_present(provider) is present
+
+
+def test_key_table_matches_providers() -> None:
+    assert agent.PROVIDER_KEY_ENVS == KEY_NAMES
+    assert set(agent.PROVIDER_KEY_ENVS) == set(agent.PROVIDERS)
+
+
 # --- smoke: zero cost, the real script ----------------------------------------
 
 
@@ -713,6 +860,8 @@ def test_smoke_inject_02_through_the_real_script(
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(agent, "_openrouter_client", client)
     monkeypatch.setattr(agent, "_config", None)  # the script has to configure it
+    # Passes the key preflight; the client above is a fake, so it is never sent.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-smoke-not-a-real-key")
     smoke_cfg = _only(cfg, "inject-02")
     monkeypatch.setattr(run_eval, "v2_config", lambda: smoke_cfg)
     monkeypatch.chdir(REPO)

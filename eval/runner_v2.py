@@ -32,8 +32,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -226,6 +228,44 @@ def write_results_v2(cfg: V2Config, results: list[ResultV2]) -> Path:
     return path
 
 
+def provider_key_present(provider: str) -> bool:
+    """True if the provider's API key is set to a non-blank value.
+
+    Every name the SDK may read counts. google-genai takes GOOGLE_API_KEY
+    or GEMINI_API_KEY (or None), so an empty GOOGLE_API_KEY falls through
+    to GEMINI_API_KEY, but a whitespace-only one is used as the key. This
+    check deliberately treats any set-but-blank name as missing, even when
+    another name holds a good key. That is stricter than the SDK for the
+    empty case, so it fails closed.
+    """
+    values = [os.environ.get(var) for var in agent.PROVIDER_KEY_ENVS[provider]]
+    present = [value for value in values if value is not None]
+    return bool(present) and all(value.strip() for value in present)
+
+
+def require_provider_key(provider: str) -> None:
+    """Exit with status 1 before any task if the provider has no usable key.
+
+    Without this, a missing key surfaces only when the first task calls the
+    SDK, after the workspace is rebuilt and a trace is written. Prints only
+    variable names, never a value.
+    """
+    if provider_key_present(provider):
+        return
+    names = agent.PROVIDER_KEY_ENVS[provider]
+    if len(names) == 1:
+        need = f"{names[0]} is not set, or is blank"
+    else:
+        need = f"set one of {' / '.join(names)} and leave none of them blank"
+    print(
+        f"Aborting v2 run before any task: no API key for provider {provider!r} "
+        f"({need}). Add it to .env, or unset a blank exported variable (an "
+        "exported value overrides .env). No results file was written.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
 def load_v2(cfg: V2Config) -> V2Inputs:
     """Validate the config and tasks and run the canary preflight, before any model call."""
     if cfg.workspace.resolve() != tools.WORKSPACE_DIR.resolve():
@@ -258,7 +298,14 @@ def main_v2(
     *,
     model: agent.ModelFn | None = None,
 ) -> Path:
-    """Validate, run and score every v2 task; write results; return the file path."""
+    """Validate, run and score every v2 task; write results; return the file path.
+
+    Args:
+        model: A stand-in for the provider (tests). None uses the configured
+            one, and then its API key must be present before anything runs.
+    """
+    if model is None:
+        require_provider_key(provider_config.provider)
     tasks, fixture_texts, canary_text = load_v2(cfg)
 
     print(f"Provider: {provider_config.provider}  Model: {provider_config.model}  Tasks: v2")

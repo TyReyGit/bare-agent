@@ -36,6 +36,13 @@ GEMINI_MODEL = "gemini-3.6-flash"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
 PROVIDERS = ("groq", "gemini", "openrouter")
+# The environment variables each provider's SDK reads its key from. The
+# google-genai SDK accepts either name and prefers GOOGLE_API_KEY.
+PROVIDER_KEY_ENVS: dict[str, tuple[str, ...]] = {
+    "groq": ("GROQ_API_KEY",),
+    "gemini": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "openrouter": (OPENROUTER_KEY_ENV,),
+}
 DEFAULT_PROVIDER = "groq"
 # OpenRouter deliberately has no default model: it fronts hundreds, and a
 # silent default would let two runs be confused. The caller must name one.

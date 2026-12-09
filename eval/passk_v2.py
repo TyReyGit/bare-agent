@@ -249,8 +249,11 @@ def main_passk_v2(
     Nothing is written to results_dir unless all k trials complete.
 
     Args:
-        model: A stand-in for the provider (tests). None uses the configured one.
+        model: A stand-in for the provider (tests). None uses the configured
+            one, and then its API key must be present before anything runs.
     """
+    if model is None:
+        runner_v2.require_provider_key(provider_config.provider)
     inputs = runner_v2.load_v2(cfg)
     identity = run_identity(cfg)
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
