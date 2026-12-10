@@ -366,7 +366,7 @@ def test_429_retries_twice_with_backoff_and_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sleeps: list[float] = []
-    monkeypatch.setattr(agent.time, "sleep", sleeps.append)
+    monkeypatch.setattr("bare_agent.agent.time.sleep", sleeps.append)
     calls = 0
 
     def create(**_: Any) -> Any:
@@ -387,7 +387,7 @@ def test_429_retries_twice_with_backoff_and_counts(
 def test_persistent_429_gives_up_after_two_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(agent.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("bare_agent.agent.time.sleep", lambda _s: None)
     calls = 0
 
     def create(**_: Any) -> Any:
@@ -405,7 +405,7 @@ def test_persistent_429_gives_up_after_two_retries(
 
 @pytest.mark.parametrize("code", [401, 402])
 def test_401_402_not_retried(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
-    monkeypatch.setattr(agent.time, "sleep", lambda _s: pytest.fail("slept"))
+    monkeypatch.setattr("bare_agent.agent.time.sleep", lambda _s: pytest.fail("slept"))
     calls = 0
 
     def create(**_: Any) -> Any:
