@@ -9,6 +9,7 @@ test. The zero-cost smoke path, which shows the real console output:
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -23,9 +24,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
+import groq
+import httpx
 import httpx2
 import openai
 import pytest
+from google.genai import errors as genai_errors
 from groq.types.chat import ChatCompletionMessage, ChatCompletionMessageParam
 from groq.types.chat.chat_completion_message_tool_call import (
     ChatCompletionMessageToolCall,
@@ -815,6 +819,105 @@ def test_provider_key_present(
 def test_key_table_matches_providers() -> None:
     assert agent.PROVIDER_KEY_ENVS == KEY_NAMES
     assert set(agent.PROVIDER_KEY_ENVS) == set(agent.PROVIDERS)
+
+
+# --- invalid provider key (v2): abort on the first call -----------------------
+
+# The live bad-key responses, wrapped (httpx) form; the same verbatim bodies
+# as tests/test_providers.py, which also covers the other body shapes.
+_GROQ_401_BODY: dict[str, Any] = {
+    "error": {
+        "message": "Invalid API Key",
+        "type": "invalid_request_error",
+        "code": "invalid_api_key",
+    }
+}
+_GEMINI_400_BODY: dict[str, Any] = {
+    "error": {
+        "code": 400,
+        "message": "API key not valid. Please pass a valid API key.",
+        "status": "INVALID_ARGUMENT",
+        "details": [
+            {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "API_KEY_INVALID",
+                "domain": "googleapis.com",
+                "metadata": {"service": "generativelanguage.googleapis.com"},
+            },
+            {
+                "@type": "type.googleapis.com/google.rpc.LocalizedMessage",
+                "locale": "en-US",
+                "message": "API key not valid. Please pass a valid API key.",
+            },
+        ],
+    }
+}
+_LABEL = {"groq": "Groq", "gemini": "Gemini"}
+
+
+def _invalid_key_client(monkeypatch: pytest.MonkeyPatch, provider: str) -> list[int]:
+    """A fake SDK client that fails every call the way the provider does on a bad key."""
+    calls: list[int] = []
+    error: Exception
+    if provider == "groq":
+        request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        error = groq.AuthenticationError(
+            f"Error code: 401 - {_GROQ_401_BODY}",
+            response=httpx.Response(401, request=request, json=_GROQ_401_BODY),
+            body=_GROQ_401_BODY,
+        )
+    else:
+        error = genai_errors.ClientError(400, copy.deepcopy(_GEMINI_400_BODY), None)
+
+    def fail(**_: Any) -> Any:
+        calls.append(1)
+        raise error
+
+    if provider == "groq":
+        chat = SimpleNamespace(completions=SimpleNamespace(create=fail))
+        monkeypatch.setattr(agent, "_client", SimpleNamespace(chat=chat))
+    else:
+        models = SimpleNamespace(generate_content=fail)
+        monkeypatch.setattr(agent, "_gemini_client", SimpleNamespace(models=models))
+        monkeypatch.setattr(agent, "_gemini_last_call_at", 0.0)
+    return calls
+
+
+@pytest.mark.parametrize("entry", ["main_v2", "main_passk_v2"])
+@pytest.mark.parametrize("provider", ["groq", "gemini"])
+def test_invalid_key_aborts_on_the_first_call(
+    cfg: runner_v2.V2Config,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    entry: str,
+) -> None:
+    agent.configure(provider, "m")
+    for var in KEY_NAMES[provider]:  # passes the preflight; the client is fake
+        monkeypatch.setenv(var, f"sk-SENTINEL-{var}")
+    calls = _invalid_key_client(monkeypatch, provider)
+    used = _only(cfg, "single-01", "single-02")
+    config = agent.ProviderConfig(provider, "m")
+    with pytest.raises(SystemExit) as info:
+        if entry == "main_v2":
+            runner_v2.main_v2(used, config)
+        else:
+            passk_v2.main_passk_v2(used, config, 2, 0)
+    out, err = capsys.readouterr()
+    assert info.value.code == 1
+    assert "Aborting run" in err
+    assert _LABEL[provider] in err
+    for var in KEY_NAMES[provider]:
+        assert var in err
+    assert calls == [1]  # not retried, and the second task never ran
+    assert not cfg.results_dir.exists()
+    # Unlike a missing key: the workspace was rebuilt and one trace is kept.
+    assert cfg.workspace.is_dir()
+    traces = [p for p in cfg.traces_dir.rglob("*") if p.is_file()]
+    assert [p.name for p in traces] == ["single-01.log"]
+    trace = traces[0].read_text(encoding="utf-8")
+    assert "FatalProviderError" in trace
+    assert "SENTINEL" not in out + err + trace
 
 
 # --- smoke: zero cost, the real script ----------------------------------------

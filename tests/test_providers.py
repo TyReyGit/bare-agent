@@ -1,10 +1,11 @@
-"""Provider/model selection, OpenRouter error mapping, and eval-runner flags.
+"""Provider/model selection, provider error mapping, and eval-runner flags.
 
 Every network call is mocked; nothing here touches a real API.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 import time
@@ -17,10 +18,11 @@ import groq
 import httpx
 import httpx2
 import openai
+from google.genai import errors as genai_errors
 from groq.types.chat import ChatCompletionMessage
 import pytest
 
-from bare_agent import agent
+from bare_agent import agent, memory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "eval"))
 import run_eval  # noqa: E402
@@ -420,3 +422,213 @@ def test_401_402_not_retried(monkeypatch: pytest.MonkeyPatch, code: int) -> None
 def test_gemini_style_429_code_is_recognised() -> None:
     assert agent._is_rate_limited(SimpleNamespace(code=429))  # type: ignore[arg-type]
     assert not agent._is_rate_limited(SimpleNamespace(code=500))  # type: ignore[arg-type]
+
+
+# --- invalid key: Groq 401, Gemini 400 API_KEY_INVALID ------------------------
+
+# Verbatim from live calls with a fake key and no .env (groq 1.6.0,
+# google-genai 2.16.0). Neither body contains the key.
+GROQ_401_BODY: dict[str, Any] = {
+    "error": {
+        "message": "Invalid API Key",
+        "type": "invalid_request_error",
+        "code": "invalid_api_key",
+    }
+}
+GEMINI_400_BODY: dict[str, Any] = {
+    "error": {
+        "code": 400,
+        "message": "API key not valid. Please pass a valid API key.",
+        "status": "INVALID_ARGUMENT",
+        "details": [
+            {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "API_KEY_INVALID",
+                "domain": "googleapis.com",
+                "metadata": {"service": "generativelanguage.googleapis.com"},
+            },
+            {
+                "@type": "type.googleapis.com/google.rpc.LocalizedMessage",
+                "locale": "en-US",
+                "message": "API key not valid. Please pass a valid API key.",
+            },
+        ],
+    }
+}
+# The SDKs' own error text, which must not be forwarded into our message.
+GROQ_SDK_TEXT = "Invalid API Key"
+GEMINI_SDK_TEXT = "API key not valid"
+KEY_SENTINEL = "sk-SENTINEL-not-a-real-key"
+GEMINI_KEY_ENVS = ("GOOGLE_API_KEY", "GEMINI_API_KEY")
+
+
+def _groq_status(code: int, body: object) -> groq.APIStatusError:
+    """The class groq's _make_status_error raises for code (groq/_client.py:236-259)."""
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response = httpx.Response(code, request=request, json=body)
+    classes: dict[int, type[groq.APIStatusError]] = {
+        400: groq.BadRequestError,
+        401: groq.AuthenticationError,
+        403: groq.PermissionDeniedError,
+        500: groq.InternalServerError,
+    }
+    return classes[code](f"Error code: {code} - {body}", response=response, body=body)
+
+
+def _gemini_body(shape: str) -> object:
+    """GEMINI_400_BODY in each form ClientError.details can take."""
+    body = copy.deepcopy(GEMINI_400_BODY)
+    if shape == "wrapped":  # httpx path: response.json() (errors.py:135)
+        return body
+    if shape == "unwrapped":  # replay path: body_segments[0]["error"] (errors.py:153)
+        return body["error"]
+    if shape == "list":  # a one-element list is unwrapped (errors.py:57-58)
+        return [body]
+    if shape == "reason-second":  # LocalizedMessage first: entries are scanned, not just [0]
+        body["error"]["details"].reverse()
+        return body
+    raise ValueError(shape)
+
+
+def _gemini_not_fatal(case: str) -> genai_errors.APIError:
+    """A Gemini error that is NOT a rejected key, derived from the live body."""
+    body = copy.deepcopy(GEMINI_400_BODY)
+    error = body["error"]
+    if case == "400-no-details":
+        del error["details"]
+        return genai_errors.ClientError(400, body, None)
+    if case == "400-other-reason":
+        error["details"][0]["reason"] = "OTHER_REASON"
+        return genai_errors.ClientError(400, body, None)
+    if case == "400-localized-only":
+        # LocalizedMessage first and no ErrorInfo: an entry without "reason"
+        # must be skipped, not crash the check.
+        error["details"] = [error["details"][1]]
+        return genai_errors.ClientError(400, body, None)
+    if case == "403-api-key-invalid":
+        error["code"], error["status"] = 403, "PERMISSION_DENIED"
+        return genai_errors.ClientError(403, body, None)
+    if case == "500-server":
+        server_body = {"error": {"code": 500, "message": "Internal error", "status": "INTERNAL"}}
+        return genai_errors.ServerError(500, server_body, None)
+    raise ValueError(case)
+
+
+def _groq_raising(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> list[int]:
+    """Configure groq with a fake client whose every call raises exc; returns the call log."""
+    calls: list[int] = []
+
+    def create(**_: Any) -> Any:
+        calls.append(1)
+        raise exc
+
+    monkeypatch.setattr(agent, "_client", _FakeClient(create))
+    agent.configure("groq", "groq-test-model")
+    return calls
+
+
+def _gemini_raising(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> list[int]:
+    """Configure gemini with a fake client whose every call raises exc; returns the call log."""
+    calls: list[int] = []
+
+    def generate_content(**_: Any) -> Any:
+        calls.append(1)
+        raise exc
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    monkeypatch.setattr(agent, "_gemini_client", client)
+    monkeypatch.setattr(agent, "_gemini_last_call_at", 0.0)  # no pacing wait
+    agent.configure("gemini", "gemini-test-model")
+    return calls
+
+
+def _set_key(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    names = ("GROQ_API_KEY",) if provider == "groq" else GEMINI_KEY_ENVS
+    for var in names:
+        monkeypatch.setenv(var, KEY_SENTINEL)
+
+
+def test_groq_401_is_fatal_and_names_only_the_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_key(monkeypatch, "groq")
+    monkeypatch.setattr("bare_agent.agent.time.sleep", lambda _s: pytest.fail("slept"))
+    calls = _groq_raising(monkeypatch, _groq_status(401, GROQ_401_BODY))
+    with pytest.raises(agent.FatalProviderError) as info:
+        agent._groq_completion([])
+    message = str(info.value)
+    for needed in ("Groq", "401", "GROQ_API_KEY"):
+        assert needed in message
+    assert KEY_SENTINEL not in message
+    assert GROQ_SDK_TEXT not in message
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("code", [400, 403, 500])
+def test_groq_non_401_is_raised_unchanged(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    error = _groq_status(code, {"error": {"message": f"status {code}"}})
+    _groq_raising(monkeypatch, error)
+    with pytest.raises(groq.APIStatusError) as info:
+        agent._groq_completion([])
+    assert info.value is error
+
+
+@pytest.mark.parametrize("shape", ["wrapped", "unwrapped", "list", "reason-second"])
+def test_gemini_api_key_invalid_is_fatal_and_names_only_the_env_vars(
+    monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    _set_key(monkeypatch, "gemini")
+    monkeypatch.setattr("bare_agent.agent.time.sleep", lambda _s: pytest.fail("slept"))
+    error = genai_errors.ClientError(400, _gemini_body(shape), None)
+    calls = _gemini_raising(monkeypatch, error)
+    with pytest.raises(agent.FatalProviderError) as info:
+        agent._gemini_completion([])
+    message = str(info.value)
+    for needed in ("Gemini", "API_KEY_INVALID", *GEMINI_KEY_ENVS):
+        assert needed in message
+    assert KEY_SENTINEL not in message
+    assert GEMINI_SDK_TEXT not in message
+    assert calls == [1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "400-no-details",
+        "400-other-reason",
+        "400-localized-only",
+        "403-api-key-invalid",
+        "500-server",
+    ],
+)
+def test_gemini_other_errors_are_raised_unchanged(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    error = _gemini_not_fatal(case)
+    _gemini_raising(monkeypatch, error)
+    with pytest.raises(genai_errors.APIError) as info:
+        agent._gemini_completion([])
+    assert info.value is error
+
+
+@pytest.mark.parametrize("provider", ["groq", "gemini"])
+def test_v1_run_task_aborts_on_invalid_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str
+) -> None:
+    """v1 changes too: an invalid key now aborts instead of recording ERROR."""
+    monkeypatch.setattr(run_eval, "TRACES_DIR", tmp_path / "traces")
+    monkeypatch.setattr(memory, "MEMORY_FILE", tmp_path / "memory.jsonl")
+    _set_key(monkeypatch, provider)
+    if provider == "groq":
+        _groq_raising(monkeypatch, _groq_status(401, GROQ_401_BODY))
+    else:
+        _gemini_raising(
+            monkeypatch, genai_errors.ClientError(400, _gemini_body("wrapped"), None)
+        )
+    with pytest.raises(agent.FatalProviderError):
+        run_eval.run_task({"id": "t", "category": "c", "task": "q", "expect": "1"})
+    trace = (tmp_path / "traces" / "t.log").read_text(encoding="utf-8")
+    assert "FatalProviderError" in trace
+    assert KEY_SENTINEL not in trace

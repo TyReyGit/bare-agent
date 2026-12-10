@@ -17,8 +17,9 @@ from typing import Any, Callable
 import openai
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from groq import BadRequestError, Groq
+from groq import APIStatusError as GroqAPIStatusError, BadRequestError, Groq
 from groq.types.chat import (
     ChatCompletionAssistantMessageParam,
     ChatCompletionMessage,
@@ -62,8 +63,12 @@ class ProviderError(RuntimeError):
 class FatalProviderError(ProviderError):
     """A ProviderError that retrying the next task cannot fix (bad key, no credit).
 
+    Raised for OpenRouter 401/402, Groq 401 and Gemini 400 API_KEY_INVALID.
     Eval runners abort the whole run on this instead of recording an ERROR
-    for every remaining task.
+    for every remaining task, and write no results file. A missing key is
+    caught before any task, so nothing at all is written. An invalid key is
+    only found by the first call: by then the workspace has been rebuilt,
+    and exactly one trace (the failing task's) is kept.
     """
 
 
@@ -530,17 +535,41 @@ def _openai_compat_completion(
     raise RuntimeError("Unreachable: retry loop exited without returning or raising.")
 
 
+def _groq_error(exc: GroqAPIStatusError) -> FatalProviderError | None:
+    """Map a Groq 401 to a fatal, actionable error, else None (raised unchanged).
+
+    The groq SDK raises AuthenticationError (status_code 401) for a key it
+    rejects; the next call would fail identically.
+    """
+    if exc.status_code == 401:
+        return FatalProviderError(
+            f"Groq returned 401 (unauthorized). Check that {PROVIDER_KEY_ENVS['groq'][0]} "
+            "is set, correct and not revoked."
+        )
+    return None
+
+
 def _groq_completion(messages: list[ChatCompletionMessageParam]) -> ChatCompletionMessage:
-    """Send the conversation to Groq and return the assistant's reply."""
+    """Send the conversation to Groq and return the assistant's reply.
+
+    A 401 becomes a FatalProviderError; any other status error is raised
+    unchanged.
+    """
     global _client
     if _client is None:
         _client = Groq()  # reads GROQ_API_KEY from the environment
-    return _openai_compat_completion(
-        _client.chat.completions.create,
-        active_config().model,
-        messages,
-        retry_tool_use_failed=True,
-    )
+    try:
+        return _openai_compat_completion(
+            _client.chat.completions.create,
+            active_config().model,
+            messages,
+            retry_tool_use_failed=True,
+        )
+    except GroqAPIStatusError as exc:
+        friendly = _groq_error(exc)
+        if friendly is None:
+            raise
+        raise friendly from None
 
 
 def _openrouter_error(exc: openai.APIStatusError, model: str) -> ProviderError | None:
@@ -601,6 +630,41 @@ def _openrouter_completion(
         raise friendly from None
 
 
+_GEMINI_BAD_KEY_REASON = "API_KEY_INVALID"
+
+
+def _gemini_error(exc: genai_errors.ClientError) -> FatalProviderError | None:
+    """Map Gemini's rejected-key error to a fatal, actionable one, else None.
+
+    Fatal only for HTTP 400 where any entry in the error's details list has
+    reason API_KEY_INVALID, which is what an invalid key returns (Google
+    sends it in a google.rpc.ErrorInfo entry; @type is not checked). Every
+    other 400 is a request problem and is raised unchanged. The match is on
+    that structured reason, never on the message text; entries without a
+    reason are skipped. ClientError.details is the decoded body:
+    {"error": {...}} on the live httpx path, the inner dict on the SDK's
+    replay path, and both are read.
+    """
+    if exc.code != 400:
+        return None
+    body = exc.details
+    error = body.get("error", body) if isinstance(body, dict) else None
+    entries = error.get("details") if isinstance(error, dict) else None
+    if not isinstance(entries, list):
+        return None
+    if not any(
+        isinstance(entry, dict) and entry.get("reason") == _GEMINI_BAD_KEY_REASON
+        for entry in entries
+    ):
+        return None
+    names = " / ".join(PROVIDER_KEY_ENVS["gemini"])
+    return FatalProviderError(
+        f"Gemini returned 400 {_GEMINI_BAD_KEY_REASON} (the API key was rejected). "
+        f"Check that {names} is correct and not revoked; google-genai uses "
+        "GOOGLE_API_KEY when both are set."
+    )
+
+
 def _gemini_completion(
     messages: list[ChatCompletionMessageParam],
 ) -> ChatCompletionMessage:
@@ -610,7 +674,8 @@ def _gemini_completion(
     translates in and out at the boundary so run_agent never learns which
     provider it is talking to. Automatic function calling is disabled: the
     SDK would otherwise execute the tools itself, bypassing the sandbox in
-    tools.py entirely.
+    tools.py entirely. A rejected key (400 API_KEY_INVALID) becomes a
+    FatalProviderError; any other ClientError is raised unchanged.
     """
     global _gemini_client, _gemini_call_counter, _gemini_last_call_at
     if _gemini_client is None:
@@ -626,19 +691,25 @@ def _gemini_completion(
     _gemini_last_call_at = time.monotonic()
 
     client = _gemini_client
-    response = _send_with_429_retry(
-        lambda: client.models.generate_content(
-            model=active_config().model,
-            contents=contents,
-            config=genai_types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=[_gemini_tool()],
-                automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(
-                    disable=True
+    try:
+        response = _send_with_429_retry(
+            lambda: client.models.generate_content(
+                model=active_config().model,
+                contents=contents,
+                config=genai_types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    tools=[_gemini_tool()],
+                    automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(
+                        disable=True
+                    ),
                 ),
-            ),
+            )
         )
-    )
+    except genai_errors.ClientError as exc:
+        friendly = _gemini_error(exc)
+        if friendly is None:
+            raise
+        raise friendly from None
 
     tool_calls = []
     for call in response.function_calls or []:
