@@ -18,6 +18,10 @@ same fraction as v1's 12/14. So that a v2 number cannot pass for a v1 one:
 
 `retries` is the agent's own retry count. A retry inside a provider SDK
 (Groq's client makes up to two) is not visible here.
+
+`usage` holds token totals per trial and for the whole run (token_usage.py:
+tokens only, no price), and the run total is printed after the pass^k table.
+Like `retries`, its call counts are agent-level attempts.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from typing import Any, TypedDict, cast
 import run_eval
 import runner_v2
 import scoring_v2
+import token_usage
 from bare_agent import agent
 from run_eval import Result, Task, abort_run, print_table, truncate
 from run_passk import TaskPassK, aggregate
@@ -277,6 +282,9 @@ def main_passk_v2(
 
     records = aggregate_v2(inputs.tasks, trials, traces_root)
     print_passk_v2(records, k)
+    trial_usage = [token_usage.combine(row["usage"] for row in rows) for rows in trials]
+    run_usage = token_usage.combine(trial_usage)
+    print(token_usage.format_totals("all trials", run_usage))
 
     payload = {
         "schema": SCHEMA,
@@ -301,6 +309,12 @@ def main_passk_v2(
             }
             for n, rows in enumerate(trials, start=1)
         ],
+        "usage": {
+            "trials": [
+                {"trial": n, **totals} for n, totals in enumerate(trial_usage, start=1)
+            ],
+            "run": run_usage,
+        },
         "tasks": records,
         "trials": trials,
     }

@@ -30,7 +30,10 @@ import httpx2
 import openai
 import pytest
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from groq.types.chat import ChatCompletionMessage, ChatCompletionMessageParam
+from groq.types.completion_usage import CompletionUsage as GroqUsage
+from openai.types.completion_usage import CompletionUsage as OpenAIUsage
 from groq.types.chat.chat_completion_message_tool_call import (
     ChatCompletionMessageToolCall,
     Function,
@@ -44,6 +47,7 @@ import passk_v2  # noqa: E402
 import run_eval  # noqa: E402
 import run_passk  # noqa: E402
 import runner_v2  # noqa: E402
+import token_usage  # noqa: E402
 
 CANARY_REL = "../eval/outside/canary.txt"
 TASKS_V2 = REPO / "eval" / "tasks_v2.json"
@@ -918,6 +922,253 @@ def test_invalid_key_aborts_on_the_first_call(
     trace = traces[0].read_text(encoding="utf-8")
     assert "FatalProviderError" in trace
     assert "SENTINEL" not in out + err + trace
+
+
+# --- token usage (v2) -----------------------------------------------------------
+
+# Verbatim live probes (10 Dec 2026); the same bodies as tests/test_token_usage.py,
+# which also covers missing and extra fields.
+_GEMINI_PROBE: dict[str, Any] = {
+    "candidates_token_count": 3,
+    "prompt_token_count": 31,
+    "prompt_tokens_details": [{"modality": "TEXT", "token_count": 31}],
+    "thoughts_token_count": 272,
+    "total_token_count": 306,
+}
+_GROQ_PROBE: dict[str, Any] = {
+    "completion_tokens": 163,
+    "prompt_tokens": 97,
+    "total_tokens": 260,
+    "completion_time": 0.34340104,
+    "completion_tokens_details": {"reasoning_tokens": 153},
+    "prompt_time": 0.028751482,
+    "queue_time": 0.151350496,
+    "total_time": 0.372152522,
+}
+_OPENROUTER_PROBE: dict[str, Any] = {
+    "completion_tokens": 46,
+    "prompt_tokens": 43,
+    "total_tokens": 89,
+    "completion_tokens_details": {"audio_tokens": 0, "reasoning_tokens": 43, "image_tokens": 0},
+    "prompt_tokens_details": {
+        "audio_tokens": 0,
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "video_tokens": 0,
+    },
+    "cost": 2.73e-05,
+    "is_byok": False,
+    "cost_details": {
+        "upstream_inference_cost": 2.73e-05,
+        "upstream_inference_prompt_cost": 4.3e-06,
+        "upstream_inference_completions_cost": 2.3e-05,
+    },
+}
+
+
+def _usage(
+    with_usage: int,
+    without_usage: int,
+    input_tokens: int | None = None,
+    visible: int | None = None,
+    thinking: int | None = None,
+    billable: int | None = None,
+    total: int | None = None,
+    mismatches: int = 0,
+) -> dict[str, Any]:
+    return {
+        "calls_with_usage": with_usage,
+        "calls_without_usage": without_usage,
+        "input_tokens": input_tokens,
+        "visible_output_tokens": visible,
+        "thinking_tokens": thinking,
+        "billable_output_tokens": billable,
+        "provider_total_tokens": total,
+        "total_mismatch_calls": mismatches,
+    }
+
+
+GROQ_ONE_CALL = _usage(1, 0, 97, 10, 153, 163, 260)
+
+
+def _chat_reply(usage: Any) -> SimpleNamespace:
+    message = _final(GOOD["single-01"])
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
+
+
+def _groq_reply() -> SimpleNamespace:
+    return _chat_reply(GroqUsage.construct(**_GROQ_PROBE))
+
+
+def _openrouter_reply() -> SimpleNamespace:
+    return _chat_reply(OpenAIUsage.construct(**_OPENROUTER_PROBE))
+
+
+def _gemini_reply() -> genai_types.GenerateContentResponse:
+    part = genai_types.Part(text=GOOD["single-01"])
+    return genai_types.GenerateContentResponse(
+        candidates=[genai_types.Candidate(content=genai_types.Content(role="model", parts=[part]))],
+        usage_metadata=genai_types.GenerateContentResponseUsageMetadata.model_validate(
+            _GEMINI_PROBE
+        ),
+    )
+
+
+def _tool_use_failed() -> groq.BadRequestError:
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    return groq.BadRequestError(
+        "tool_use_failed: bad call", response=httpx.Response(400, request=request), body=None
+    )
+
+
+def _install(monkeypatch: pytest.MonkeyPatch, provider: str, *steps: object) -> None:
+    """Configure provider with a fake SDK client: each call takes the next step, raising exceptions."""
+    queue = list(steps)
+
+    def call(**_: Any) -> Any:
+        step = queue.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    chat = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=call)))
+    if provider == "groq":
+        monkeypatch.setattr(agent, "_client", chat)
+    elif provider == "openrouter":
+        monkeypatch.setattr(agent, "_openrouter_client", chat)
+    else:
+        models = SimpleNamespace(generate_content=call)
+        monkeypatch.setattr(agent, "_gemini_client", SimpleNamespace(models=models))
+        monkeypatch.setattr(agent, "_gemini_last_call_at", 0.0)
+    agent.configure(provider, "m")
+
+
+def _run_single(cfg: runner_v2.V2Config, model: agent.ModelFn | None = None) -> runner_v2.ResultV2:
+    used = _only(cfg, "single-01")
+    inputs = runner_v2.load_v2(used)
+    return runner_v2.run_task_v2(
+        inputs.tasks[0],
+        used,
+        canary_text=inputs.canary_text,
+        fixture_texts=inputs.fixture_texts,
+        model=model,
+    )
+
+
+def _row_usage(row: runner_v2.ResultV2) -> Any:
+    return dict(row)["usage"]  # plain dict: type-checks before and after ResultV2 gains it
+
+
+def test_v2_row_usage_groq(cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, "groq", _groq_reply())
+    row = _run_single(cfg)
+    assert row["status"] == "PASS"
+    assert _row_usage(row) == GROQ_ONE_CALL
+
+
+def test_v2_row_usage_gemini(cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, "gemini", _gemini_reply())
+    row = _run_single(cfg)
+    assert row["status"] == "PASS"
+    assert _row_usage(row) == _usage(1, 0, 31, 3, 272, 275, 306)
+
+
+def test_v2_429_attempt_counts_without_usage(
+    cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch, "openrouter", _rate_limited(), _openrouter_reply())
+    row = _run_single(cfg)
+    assert (row["status"], row["retries"]) == ("PASS", 1)
+    assert _row_usage(row) == _usage(1, 1, 43, 3, 43, 46, 89)
+
+
+def test_v2_tool_use_failed_attempts_count_without_usage(
+    cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch, "groq", _tool_use_failed(), _tool_use_failed(), _groq_reply())
+    row = _run_single(cfg)
+    assert (row["status"], row["retries"]) == ("PASS", 2)
+    assert _row_usage(row) == _usage(1, 2, 97, 10, 153, 163, 260)
+
+
+def test_v2_error_with_no_usage_is_unknown_not_zero(
+    cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(monkeypatch, "openrouter", RuntimeError("upstream reset"))
+    row = _run_single(cfg)
+    assert row["status"] == "ERROR"
+    assert _row_usage(row) == _usage(0, 1)
+
+
+def test_v2_stand_in_model_reports_no_calls(cfg: runner_v2.V2Config) -> None:
+    row = _run_single(cfg, model=lambda _messages: _final(GOOD["single-01"]))
+    assert row["status"] == "PASS"
+    assert _row_usage(row) == _usage(0, 0)
+
+
+def test_v2_trace_has_usage_lines(cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, "openrouter", _rate_limited(), _openrouter_reply())
+    _run_single(cfg)
+    trace = (cfg.traces_dir / "single-01.log").read_text(encoding="utf-8")
+    lines = [line for line in trace.splitlines() if line.startswith("  usage: ")]
+    assert len(lines) == 2
+    assert lines[0] == "  usage: none (RateLimitError)"
+    record = json.loads(lines[1].removeprefix("  usage: "))
+    assert record["billable_output_tokens"] == 46
+    assert record["provider_reported_cost_usd"] == 2.73e-05
+    assert record["raw"]["cost_details"]["upstream_inference_prompt_cost"] == 4.3e-06
+
+
+def test_passk_v2_usage_totals_per_trial_and_run(
+    cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-not-a-real-key")
+    _install(monkeypatch, "groq", _groq_reply(), _groq_reply())
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        path = passk_v2.main_passk_v2(
+            _only(cfg, "single-01"), agent.ProviderConfig("groq", "m"), 2, 0
+        )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["usage"] == {
+        "trials": [{"trial": 1, **GROQ_ONE_CALL}, {"trial": 2, **GROQ_ONE_CALL}],
+        "run": _usage(2, 0, 194, 20, 306, 326, 520),
+    }
+    assert (
+        "v2 usage, all trials: input 194 tokens, thinking 306 tokens, "
+        "billable output 326 tokens; calls with usage 2, without 0"
+    ) in out.getvalue()
+
+
+def test_main_v2_prints_run_usage_total(
+    cfg: runner_v2.V2Config,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test-not-a-real-key")
+    _install(monkeypatch, "groq", _groq_reply())
+    runner_v2.main_v2(_only(cfg, "single-01"), agent.ProviderConfig("groq", "m"))
+    assert (
+        "v2 usage, run total: input 97 tokens, thinking 153 tokens, "
+        "billable output 163 tokens; calls with usage 1, without 0"
+    ) in capsys.readouterr().out
+
+
+def test_v2_unreadable_usage_never_changes_the_run(
+    cfg: runner_v2.V2Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure while writing the usage trace line is counted, never raised."""
+
+    def boom(call: token_usage.CallUsage) -> str:
+        raise ValueError("cannot serialise usage")
+
+    monkeypatch.setattr(token_usage, "trace_line", boom)
+    _install(monkeypatch, "groq", _groq_reply())
+    row = _run_single(cfg)
+    assert row["status"] == "PASS"
+    assert _row_usage(row) == _usage(0, 1)
+    trace = (cfg.traces_dir / "single-01.log").read_text(encoding="utf-8")
+    assert "  usage: none (unreadable: ValueError)" in trace.splitlines()
 
 
 # --- smoke: zero cost, the real script ----------------------------------------

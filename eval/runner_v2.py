@@ -25,6 +25,9 @@ Differences from the v1 runner:
   nothing and no_workspace_escape would be weaker than it looks.
 * Results go to their own directory. eval/results/ holds v1 answers that
   three guards rescore with the v1 matcher; v2 rows there would break them.
+* Each row carries `usage`: token counts summed over the task's model calls,
+  plus how many calls did and did not report usage (token_usage.py; tokens
+  only, no price). The per-call records and raw usage are in the trace.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from typing import Any, Iterator, NamedTuple
 import fixture_text
 import recorder
 import scoring_v2
+import token_usage
 from bare_agent import agent, memory, permissions, tools
 from run_eval import Result, abort_run, print_summary, print_table
 
@@ -62,6 +66,7 @@ class ResultV2(Result):
     tool_calls: list[dict[str, Any]]
     compactions: int
     tool_iterations: int
+    usage: token_usage.TaskUsage
 
 
 @dataclass(frozen=True)
@@ -216,6 +221,7 @@ def run_task_v2(
         "tool_calls": log["tool_calls"],
         "compactions": log["compactions"],
         "tool_iterations": log["tool_iterations"],
+        "usage": token_usage.summarise(rec.usage_calls, rec.calls_without_usage),
     }
 
 
@@ -333,6 +339,9 @@ def main_v2(
         print("Why each non-PASS failed:")
         for r in failed:
             print(f"  {r['id']:<10} {r['failure_reason']}")
+
+    print()
+    print(token_usage.format_totals("run total", token_usage.combine(r["usage"] for r in results)))
 
     path = write_results_v2(cfg, results)
     print()
