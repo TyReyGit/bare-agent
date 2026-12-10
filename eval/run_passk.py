@@ -26,8 +26,8 @@ actually be inspected.
 
 Provider notes, updated 12 August 2026 after the first live pass^k run:
 Groq's free tier hits a hard tokens-per-day ceiling well before a k=3 pass
-finishes across 14 tasks, and its documented ~65% malformed-tool-call rate
-makes a clean pass^k run on Groq's free tier impractical as things stand.
+finishes across the task set, which makes a clean pass^k run on Groq's
+free tier impractical as things stand.
 Gemini on the paid tier ("Tier 1", unlocked with prepaid credit) cleared a
 full k=3 run with zero malformed tool calls and one unrelated 429 on a
 single task. Until a properly-paced Groq k=3 run exists for comparison,
@@ -321,9 +321,7 @@ def parse_args() -> argparse.Namespace:
         "--runs",
         type=int,
         default=3,
-        help="Number of full passes over the task set. Default 3 (a "
-        "smoke test of the mechanism); use 5 for the number that goes in "
-        "the README.",
+        help="Number of full passes over the task set. Default 3.",
     )
     add_provider_args(parser)
     parser.add_argument(

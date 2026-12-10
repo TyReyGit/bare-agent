@@ -621,6 +621,23 @@ def test_no_percentage_or_rate_is_printed_or_stored(
     assert not [value for value in values(data) if isinstance(value, float)]
 
 
+def test_main_v2_summary_is_a_count_not_a_percentage(cfg: runner_v2.V2Config) -> None:
+    """The single run reports like pass^k: a count out of 21 and no percentage anywhere."""
+    model = _answering({"single-01": "14", "chain-01": "1", "bash-01": "9"})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        runner_v2.main_v2(cfg, FAKE, model=model)
+    printed = out.getvalue()
+    assert "18/21" in printed, printed
+    assert "%" not in printed and "Pass rate" not in printed, printed
+    (headline,) = [line for line in printed.splitlines() if line.startswith("v2 pass@1:")]
+    assert headline == "v2 pass@1: 18/21 tasks [v2 baseline, not comparable to v1]"
+
+
+def test_not_comparable_tag_is_shared_by_both_v2_paths() -> None:
+    assert runner_v2.NOT_COMPARABLE_V1 == passk_v2.NOT_COMPARABLE
+
+
 def test_banner_is_first_and_last(eighteen_of_21: tuple[dict[str, Any], str]) -> None:
     lines = eighteen_of_21[1].strip().splitlines()
     assert lines[0] == lines[-1]

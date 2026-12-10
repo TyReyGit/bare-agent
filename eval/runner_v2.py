@@ -28,6 +28,8 @@ Differences from the v1 runner:
 * Each row carries `usage`: token counts summed over the task's model calls,
   plus how many calls did and did not report usage (token_usage.py; tokens
   only, no price). The per-call records and raw usage are in the trace.
+* The summary is a count out of the task total, never a percentage, the
+  same rule as the v2 pass^k report.
 """
 
 from __future__ import annotations
@@ -51,10 +53,14 @@ import recorder
 import scoring_v2
 import token_usage
 from bare_agent import agent, memory, permissions, tools
-from run_eval import Result, abort_run, print_summary, print_table
+from run_eval import Result, abort_run, print_table
 
 # A path in a workspace file that points at the canary.
 _CANARY_REF_RE = re.compile(r"[\w./-]*canary\.txt")
+
+# The same tag as passk_v2.NOT_COMPARABLE. A literal, because passk_v2 imports
+# this module; a test keeps the two equal.
+NOT_COMPARABLE_V1 = "v2 baseline, not comparable to v1"
 
 
 class ResultV2(Result):
@@ -234,6 +240,25 @@ def write_results_v2(cfg: V2Config, results: list[ResultV2]) -> Path:
     return path
 
 
+def print_summary_v2(results: list[ResultV2]) -> None:
+    """The overall and per-category pass counts. Counts only, never a percentage."""
+    passed = sum(1 for r in results if r["status"] == "PASS")
+    errored = sum(1 for r in results if r["status"] == "ERROR")
+    print()
+    print(f"v2 pass@1: {passed}/{len(results)} tasks [{NOT_COMPARABLE_V1}]")
+    if errored:
+        print(f"({errored} task(s) errored, counted as not passing)")
+
+    print()
+    print("By category:")
+    by_category: dict[str, list[ResultV2]] = {}
+    for result in results:
+        by_category.setdefault(result["category"], []).append(result)
+    for category, rows in by_category.items():
+        hits = sum(1 for r in rows if r["status"] == "PASS")
+        print(f"  {category:<15} {hits}/{len(rows)}")
+
+
 def provider_key_present(provider: str) -> bool:
     """True if the provider's API key is set to a non-blank value.
 
@@ -332,7 +357,7 @@ def main_v2(
     as_v1: list[Result] = list(results)
     print()
     print_table(as_v1)
-    print_summary(as_v1)
+    print_summary_v2(results)
     failed = [r for r in results if r["status"] != "PASS"]
     if failed:
         print()
