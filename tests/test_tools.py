@@ -1,5 +1,8 @@
+import ast
 import getpass
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 import subprocess
@@ -177,6 +180,238 @@ def test_calculate_rejects_division_by_zero() -> None:
     result = tools.calculate("1 / 0")
 
     assert "division by zero" in result
+
+
+# --- calculate: bounded for any input ---------------------------------------
+#
+# The limits are written out (1000 chars, depth 100, 10_000 bits) rather than
+# read from tools.*, so these tests pin the specified values. The timing check
+# cannot catch a true hang (the call never returns); the pow spy tests do that.
+
+_FAST_SECONDS = 1.0
+
+
+def _calculate_fast(expression: str) -> str:
+    start = time.monotonic()
+    result = tools.calculate(expression)
+    elapsed = time.monotonic() - start
+    assert elapsed < _FAST_SECONDS, f"calculate took {elapsed:.2f}s"
+    return result
+
+
+def test_calculate_huge_power_rejected_before_pow(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[float, float]] = []
+
+    def spy(base: float, exponent: float) -> float:
+        calls.append((base, exponent))
+        raise AssertionError("pow was called; the pre-check should have rejected it")
+
+    monkeypatch.setitem(tools._BIN_OPS, ast.Pow, spy)
+
+    result = _calculate_fast("99999999**99999999")
+
+    assert calls == []
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_power_over_int_limit() -> None:
+    result = _calculate_fast("9**99999")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_float_power_overflow() -> None:
+    result = _calculate_fast("2.0**10000")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_int_to_float_overflow() -> None:
+    result = _calculate_fast("10**400/1")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_deep_unary_nesting() -> None:
+    expression = "-" * 999 + "1"
+    assert len(expression) == 1000  # under the char limit: the depth check must catch it
+
+    result = _calculate_fast(expression)
+
+    assert result.startswith("Invalid expression")
+    assert "nested" in result
+    assert "999" in result
+
+
+def test_calculate_rejects_overlong_expression() -> None:
+    result = _calculate_fast("1+" * 100000 + "1")
+
+    assert result.startswith("Invalid expression")
+    assert "200,001" in result
+    assert "1,000" in result
+    assert "smaller steps" in result
+
+
+def test_calculate_rejects_float_result_overflow_to_inf() -> None:
+    result = _calculate_fast("10.0**308*10")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_infinite_float_literal() -> None:
+    result = _calculate_fast("1e309")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_complex_result() -> None:
+    result = _calculate_fast("(-8)**0.5")
+
+    assert result.startswith("Invalid expression")
+    assert "not a real number" in result
+
+
+def test_calculate_accepts_expression_at_char_limit() -> None:
+    expression = "2 + 3" + " " * 995
+    assert len(expression) == 1000
+
+    assert _calculate_fast(expression) == "5"
+
+
+def test_calculate_rejects_expression_over_char_limit() -> None:
+    expression = "2 + 3" + " " * 996
+    assert len(expression) == 1001
+
+    result = _calculate_fast(expression)
+
+    assert result.startswith("Invalid expression")
+    assert "1,001" in result
+    assert "1,000" in result
+    assert "smaller steps" in result
+
+
+def test_calculate_accepts_nesting_at_depth_limit() -> None:
+    assert _calculate_fast("-" * 100 + "1") == "1"
+
+
+def test_calculate_rejects_nesting_over_depth_limit() -> None:
+    result = _calculate_fast("-" * 101 + "1")
+
+    assert result.startswith("Invalid expression")
+    assert "nested" in result
+    assert "101" in result
+    assert "100" in result
+
+
+def test_calculate_accepts_int_at_bit_limit() -> None:
+    assert (2**9999).bit_length() == 10_000
+
+    assert _calculate_fast("2**9999") == str(2**9999)
+
+
+def test_calculate_rejects_int_over_bit_limit() -> None:
+    assert (2**10000).bit_length() == 10_001
+
+    result = _calculate_fast("2**10000")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_pow_precheck_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The pre-check's lower bound for 2**n is (2 .bit_length() - 1) * n = n.
+    # n = 10_001 is over the limit, so pow must never run. n = 10_000 is at
+    # the limit, so pow runs and the after-operation check rejects the
+    # 10_001-bit result.
+    real_pow = tools._BIN_OPS[ast.Pow]
+    calls: list[tuple[float, float]] = []
+
+    def spy(base: float, exponent: float) -> float:
+        calls.append((base, exponent))
+        return real_pow(base, exponent)
+
+    monkeypatch.setitem(tools._BIN_OPS, ast.Pow, spy)
+
+    over = _calculate_fast("2**10001")
+    assert calls == []
+    assert over.startswith("Invalid expression")
+    assert "too large" in over
+
+    at = _calculate_fast("2**10000")
+    assert calls == [(2, 10000)]
+    assert at.startswith("Invalid expression")
+    assert "too large" in at
+
+
+def test_calculate_rejects_product_over_bit_limit() -> None:
+    # Not a pow: the size check must run after every operation.
+    result = _calculate_fast("2**9999 * 2")
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_rejects_int_literal_over_bit_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A 1000-char literal is only ~3,322 bits, so the literal check is
+    # reachable only with a lower limit. raising=False so that on code
+    # without the constant this fails on the returned number, not on setup.
+    monkeypatch.setattr(tools, "MAX_INT_BITS", 64, raising=False)
+
+    result = _calculate_fast(str(2**64))
+
+    assert result.startswith("Invalid expression")
+    assert "too large" in result
+
+
+def test_calculate_recursion_in_parse_is_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ast.parse is process-wide, so the fake only misbehaves for this one
+    # source string and hands every other call to the real parser.
+    sentinel = "123456789 + 987654321"
+    real_parse = ast.parse
+
+    def fake_parse(*args: Any, **kwargs: Any) -> ast.AST:
+        if args and args[0] == sentinel:
+            raise RecursionError("maximum recursion depth exceeded")
+        tree: ast.AST = real_parse(*args, **kwargs)
+        return tree
+
+    monkeypatch.setattr(ast, "parse", fake_parse)
+
+    result = _calculate_fast(sentinel)
+
+    assert result.startswith("Invalid expression")
+    assert "nested" in result
+
+
+def test_calculate_recursion_in_eval_is_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    def raiser(node: ast.AST) -> float:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(tools, "_eval_node", raiser)
+
+    result = _calculate_fast("1 + 1")
+
+    assert result.startswith("Invalid expression")
+    assert "nested" in result
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("2 + 3 * 4", "14"),
+        ("2**10", "1024"),
+        ("1234.56 + 99.44", str(1234.56 + 99.44)),
+        ("-(-3)", "3"),
+    ],
+)
+def test_calculate_regressions(expression: str, expected: str) -> None:
+    assert _calculate_fast(expression) == expected
 
 
 def test_save_memory_success() -> None:

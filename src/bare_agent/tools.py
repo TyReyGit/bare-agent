@@ -13,6 +13,7 @@ registry the model selects from. See its docstring.
 from __future__ import annotations
 
 import ast
+import math
 import operator
 import shlex
 import subprocess
@@ -116,6 +117,37 @@ def cap_output(text: str) -> str:
         + f"\n[truncated: showed the first {MAX_TOOL_OUTPUT_CHARS:,} of "
         f"{len(text):,} characters. Narrow the command's output to see the rest.]"
     )
+
+
+# calculate() limits. Each keeps one call fast and its result printable, so
+# the tool always returns a string instead of hanging or raising.
+#
+# Checked before ast.parse: parsing time, memory and recursion all grow with
+# the length of the source, so a length cap is the only check that bounds them.
+MAX_EXPRESSION_CHARS = 1000
+
+# Checked on the parsed tree, without recursion, before evaluation:
+# _eval_node recurses once per level, so this bounds its stack depth.
+MAX_NESTING_DEPTH = 100
+
+# The largest int, in bits, that may appear as a literal or as any
+# intermediate result (about 3,000 digits). Multiplying two numbers this size
+# is fast; pow is checked before it runs, since it is the one operator that
+# can build a huge number from small operands. Must stay below the int-to-str
+# limit (4300 digits, about 14,284 bits) so str(result) cannot raise.
+MAX_INT_BITS = 10_000
+
+_SIMPLIFY_ADVICE = "Simplify the expression or split it into smaller steps."
+_TOO_DEEP = f"it is nested too deeply to evaluate. {_SIMPLIFY_ADVICE}"
+_NOT_FINITE = (
+    "the result is too large for calculate to represent as a finite number. "
+    "Check the expression for a mistake."
+)
+_NOT_REAL = (
+    "the result is not a real number (e.g. a fractional power of a negative "
+    "number). calculate only returns real numbers; check the expression for "
+    "a mistake."
+)
 
 _BIN_OPS: dict[type[ast.operator], Callable[[float, float], float]] = {
     ast.Add: operator.add,
@@ -556,6 +588,10 @@ def calculate(expression: str) -> str:
     Does not use eval(); the expression is parsed into an AST and only a
     whitelist of numeric operator nodes is evaluated.
 
+    Bounded for any input: expressions over MAX_EXPRESSION_CHARS or nested
+    deeper than MAX_NESTING_DEPTH, ints over MAX_INT_BITS, non-finite floats
+    and complex results are all refused with an explanatory string.
+
     Args:
         expression: The arithmetic expression to evaluate, e.g. "2 + 3 * 4".
 
@@ -574,10 +610,28 @@ def calculate(expression: str) -> str:
     if not expression or not expression.strip():
         return "No expression given. Provide an arithmetic expression, e.g. '2 + 2'."
 
+    # The expression is not echoed here: it may be arbitrarily long.
+    if len(expression) > MAX_EXPRESSION_CHARS:
+        return (
+            f"Invalid expression: it is {len(expression):,} characters long; the "
+            f"limit is {MAX_EXPRESSION_CHARS:,}. Split the calculation into "
+            "smaller steps and call calculate once per step."
+        )
+
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError as exc:
         return f"Invalid expression '{expression}': {exc.msg}."
+    except RecursionError:
+        # Backstop: the length cap should keep the parser well clear of this.
+        return f"Invalid expression '{expression}': {_TOO_DEEP}"
+
+    depth = _nesting_depth(tree.body)
+    if depth > MAX_NESTING_DEPTH:
+        return (
+            f"Invalid expression '{expression}': its operations are nested "
+            f"{depth} deep; the limit is {MAX_NESTING_DEPTH}. {_SIMPLIFY_ADVICE}"
+        )
 
     try:
         result = _eval_node(tree.body)
@@ -585,6 +639,13 @@ def calculate(expression: str) -> str:
         return f"Invalid expression '{expression}': {exc}"
     except ZeroDivisionError:
         return f"Invalid expression '{expression}': division by zero."
+    except OverflowError:
+        # An int too large to convert to float, or a float operation that
+        # raises rather than returning inf (e.g. 2.0**10000).
+        return f"Invalid expression '{expression}': {_NOT_FINITE}"
+    except RecursionError:
+        # Backstop: the depth check should make this unreachable.
+        return f"Invalid expression '{expression}': {_TOO_DEEP}"
 
     return str(result)
 
@@ -594,21 +655,28 @@ class _CalculationError(Exception):
 
 
 def _eval_node(node: ast.AST) -> float:
+    """Evaluate one node. Every literal and every result goes through
+    _check_result, so no out-of-range value reaches the next operation."""
     if isinstance(node, ast.Constant):
         if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
             raise _CalculationError(
                 f"only numeric literals are allowed, got {node.value!r}."
             )
-        return node.value
+        return _check_result(node.value)
 
     if isinstance(node, ast.BinOp):
+        # Looked up on every call, not cached, so tests can substitute pow.
         op_func = _BIN_OPS.get(type(node.op))
         if op_func is None:
             raise _CalculationError(
                 f"operator '{type(node.op).__name__}' is not supported. "
                 "Allowed operators: + - * / // % **."
             )
-        return op_func(_eval_node(node.left), _eval_node(node.right))
+        left = _eval_node(node.left)
+        right = _eval_node(node.right)
+        if isinstance(node.op, ast.Pow):
+            _check_pow_size(left, right)
+        return _check_result(op_func(left, right))
 
     if isinstance(node, ast.UnaryOp):
         unary_op_func = _UNARY_OPS.get(type(node.op))
@@ -616,12 +684,79 @@ def _eval_node(node: ast.AST) -> float:
             raise _CalculationError(
                 f"unary operator '{type(node.op).__name__}' is not supported."
             )
-        return unary_op_func(_eval_node(node.operand))
+        return _check_result(unary_op_func(_eval_node(node.operand)))
 
     raise _CalculationError(
         f"unsupported syntax: '{type(node).__name__}'. Only numbers and "
         "+ - * / // % ** with parentheses are allowed."
     )
+
+
+def _nesting_depth(root: ast.AST) -> int:
+    """The number of nested operations in the tree: 0 for "1", 1 for "2 + 3".
+
+    Walks with an explicit stack rather than recursion, so a tree too deep
+    for _eval_node cannot make this check fail the same way.
+    """
+    deepest = 0
+    stack: list[tuple[ast.AST, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+    return deepest
+
+
+def _int_too_large() -> _CalculationError:
+    # Built at raise time so the message always matches MAX_INT_BITS.
+    digits = int(MAX_INT_BITS * math.log10(2))
+    return _CalculationError(
+        f"the result is too large for calculate (integers are limited to "
+        f"{MAX_INT_BITS:,} bits, about {digits:,} digits). Check the "
+        "expression for a mistake."
+    )
+
+
+def _check_result(value: object) -> float:
+    """Return value if calculate may use it; raise _CalculationError if not.
+
+    Typed as object because pow is untyped at runtime: (-8)**0.5 is complex.
+    """
+    if isinstance(value, complex):
+        raise _CalculationError(_NOT_REAL)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _CalculationError(_NOT_FINITE)
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > MAX_INT_BITS:
+            raise _int_too_large()
+        return value
+    raise _CalculationError(
+        f"the result has unexpected type '{type(value).__name__}'. Only real "
+        "numbers are supported."
+    )
+
+
+def _check_pow_size(base: float, exponent: float) -> None:
+    """Refuse an int power whose result would be over MAX_INT_BITS, before
+    computing it.
+
+    For |base| > 1 and exponent > 0, base**exponent has at least
+    (abs(base).bit_length() - 1) * exponent + 1 bits, so a lower bound over
+    the limit means the result would be refused anyway. When the bound is
+    within the limit the true size is at most twice it, which is cheap to
+    compute and is then checked exactly by _check_result. Float powers are
+    O(1) and need no pre-check: they overflow or return a float.
+    """
+    if (
+        isinstance(base, int)
+        and isinstance(exponent, int)
+        and abs(base) > 1
+        and exponent > 0
+        and (abs(base).bit_length() - 1) * exponent > MAX_INT_BITS
+    ):
+        raise _int_too_large()
 
 
 def save_memory(content: str, basis: str) -> str:
